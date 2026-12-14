@@ -82,8 +82,8 @@ final class PinTransferTests: XCTestCase {
             try write("old-manifest", "CURRENT", in: target)
 
             XCTAssertThrowsError(try History.replace(
-                from: .init(records: sourceRecords, projects: root.appendingPathComponent("source-projects"), pinDatabase: source),
-                to: .init(records: targetRecords, projects: root.appendingPathComponent("target-projects"), pinDatabase: target),
+                from: .init(records: sourceRecords, pinDatabase: source),
+                to: .init(records: targetRecords, pinDatabase: target),
                 storage: root,
                 validate: {
                     if try read("CURRENT", in: target) == "new-manifest" {

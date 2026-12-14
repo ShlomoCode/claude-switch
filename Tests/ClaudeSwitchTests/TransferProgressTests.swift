@@ -8,7 +8,7 @@ final class TransferProgressTests: XCTestCase {
         let start = ContinuousClock.now
         let total = 29_452
         for index in 0..<200 {
-            let progress = History.Progress(phase: .copying, completed: index * 64, total: total)
+            let progress = History.Progress(phase: .backingUp, completed: index * 64, total: total)
             XCTAssertEqual(sampler.shouldPublish(progress, at: start.advanced(by: .milliseconds(index * 5))),
                            index.isMultiple(of: 40))
         }
@@ -19,7 +19,7 @@ final class TransferProgressTests: XCTestCase {
     @MainActor
     func testCounterWidthStaysFixedWhenCountsGainDigits() {
         func measure(completed: Int, total: Int) -> CGSize {
-            let progress = History.Progress(phase: .copying, completed: completed, total: total)
+            let progress = History.Progress(phase: .updatingRecords, completed: completed, total: total)
             let view = NSHostingView(rootView: TransferProgressLabel(progress: progress)
                 .environment(\.layoutDirection, .rightToLeft).fixedSize())
             return view.fittingSize

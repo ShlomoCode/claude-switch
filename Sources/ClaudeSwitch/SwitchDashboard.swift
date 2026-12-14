@@ -275,11 +275,9 @@ struct TransferProgressLabel: View {
 
     private var phaseLabel: String {
         switch progress.phase {
-        case .planning: "בודק רשומות ותמלולים"
+        case .planning: "בודק רשומות שיחה"
         case .backingUp: "יוצר גיבוי ליעד"
-        case .copying: "מעתיק תמלולים"
         case .updatingRecords: "מעביר רשומות שיחה"
-        case .removing: "מסיר רשומות קודמות מהיעד"
         }
     }
 

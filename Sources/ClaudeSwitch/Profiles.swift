@@ -8,23 +8,10 @@ struct Profile: Codable, Identifiable, Equatable {
     let id: String
     let name: String
 
-    static let standard = Profile(id: "standard", name: "‪Claude Desktop‬")
-    var isStandard: Bool { id == Self.standard.id }
     var isSignedIn: Bool { accountID != nil }
-    var accountID: UUID? {
-        let config = desktop.appendingPathComponent("config.json")
-        guard let bytes = try? History.data(config),
-              let info = try? History.json(bytes),
-              let id = info["lastKnownAccountUuid"] as? String else { return nil }
-        return UUID(uuidString: id)
-    }
+    var accountID: UUID? { ProfileStore.account(in: desktop) }
     var root: URL { ProfileStore.root.appendingPathComponent("Profiles").appendingPathComponent(id) }
-    var desktop: URL { isStandard ? ProfileStore.support.appendingPathComponent("Claude") : root.appendingPathComponent("Desktop") }
-    var code: URL { isStandard ? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude") : root.appendingPathComponent("Code") }
-    var trustConfig: URL {
-        let directory = isStandard ? FileManager.default.homeDirectoryForCurrentUser : code
-        return directory.appendingPathComponent(".claude.json")
-    }
+    var desktop: URL { root.appendingPathComponent("Desktop") }
     var pinDatabase: URL { desktop.appendingPathComponent("Local Storage/leveldb", isDirectory: true) }
 }
 
@@ -32,6 +19,9 @@ enum ProfileStore {
     static let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
     static let root = support.appendingPathComponent("Claude Switch")
     static let settings = root.appendingPathComponent("profiles.json")
+    /// Claude opens this folder whenever it starts without `--user-data-dir`: after an update, from the Dock or
+    /// from a link. It is a link to the active profile, so every such start lands in the account chosen last.
+    static let defaultDesktop = support.appendingPathComponent("Claude")
 
     static func load(from file: URL = settings) throws -> [Profile] {
         guard FileManager.default.fileExists(atPath: file.path) else { return [] }
@@ -46,6 +36,108 @@ enum ProfileStore {
     static func save(_ profiles: [Profile]) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(profiles).write(to: settings, options: .atomic)
+    }
+
+    static func account(in desktop: URL) -> UUID? {
+        guard let bytes = try? History.data(desktop.appendingPathComponent("config.json")),
+              let info = try? History.json(bytes),
+              let id = info["lastKnownAccountUuid"] as? String else { return nil }
+        return UUID(uuidString: id)
+    }
+
+    /// The profile Claude opens when it starts without arguments.
+    static func defaultProfile(in profiles: [Profile], link: URL = defaultDesktop) -> Profile? {
+        if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: link.path) {
+            let path = URL(fileURLWithPath: target, relativeTo: link.deletingLastPathComponent()).standardizedFileURL.path
+            return profiles.first { $0.desktop.standardizedFileURL.path == path }
+        }
+        // Until it is adopted, a plain install belongs to the profile signed in to the same account.
+        guard History.isDirectory(link), let account = account(in: link) else { return nil }
+        let matches = profiles.filter { $0.accountID == account }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    /// Moves a plain default install into its profile, so the default path can become a link. Claude must be closed.
+    static func adoptDefaultInstall(_ profiles: [Profile], requireClosed: () throws -> Void) throws -> [Profile] {
+        // A pending journal names files under the current layout, so it must be restored before anything moves.
+        guard History.isDirectory(defaultDesktop), !History.hasPendingReplacement() else { return profiles }
+        var updated = profiles
+        let owner: Profile
+        if let match = defaultProfile(in: profiles) {
+            owner = match
+        } else {
+            owner = Profile(id: UUID().uuidString, name: "‪Claude Desktop‬")
+            updated.append(owner)
+        }
+        // Earlier switches wrote records and pins into the profile's own copy; they are merged back by recency.
+        // Check that the merge can run before moving anything, so a refusal leaves both copies where they were.
+        var merge: (source: History.Location, target: History.Location)?
+        let recorded = FileManager.default.enumerator(at: owner.desktop.appendingPathComponent("claude-code-sessions"),
+                                                      includingPropertiesForKeys: nil)?
+            .contains { ($0 as? URL)?.lastPathComponent.hasPrefix("local_") == true } ?? false
+        if recorded, case let previous = try History.location(owner), try !History.entries(previous.records).isEmpty {
+            let install = try History.location(desktop: defaultDesktop, displayName: owner.name)
+            guard install.records.lastPathComponent == previous.records.lastPathComponent,
+                  install.records.deletingLastPathComponent().lastPathComponent
+                    == previous.records.deletingLastPathComponent().lastPathComponent else {
+                throw SwitchError("ההתקנה הקיימת ו״\(owner.name)״ פתוחות בסביבות עבודה שונות. עבור באחת מהן לאותה סביבה ונסה שוב.")
+            }
+            merge = (previous, install)
+        }
+        let aside = try adopt(install: defaultDesktop, into: owner.desktop)
+        if let merge, let aside {
+            let relocate = { (url: URL) in URL(fileURLWithPath: aside.path + url.path.dropFirst(owner.desktop.path.count)) }
+            let source = History.Location(records: relocate(merge.source.records),
+                                          pinDatabase: merge.source.pinDatabase.map(relocate),
+                                          worktreeRegistry: merge.source.worktreeRegistry.map(relocate))
+            do {
+                _ = try History.replace(from: source, to: History.location(owner), requireClosed: requireClosed)
+            } catch {
+                // An unfinished restore still targets the adopted layout, so only a clean failure is rolled back.
+                if !History.hasPendingReplacement() {
+                    try? FileManager.default.removeItem(at: defaultDesktop)
+                    try? FileManager.default.moveItem(at: owner.desktop, to: defaultDesktop)
+                    try? FileManager.default.moveItem(at: aside, to: owner.desktop)
+                }
+                throw error
+            }
+        }
+        if updated != profiles { try save(updated) }
+        return updated
+    }
+
+    /// Returns where the profile's previous copy was set aside, if it had one.
+    @discardableResult
+    static func adopt(install link: URL, into desktop: URL) throws -> URL? {
+        let files = FileManager.default
+        try files.createDirectory(at: desktop.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                  attributes: [.posixPermissions: 0o700])
+        var aside: URL?
+        if files.fileExists(atPath: desktop.path) {
+            let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+            let previous = desktop.deletingLastPathComponent()
+                .appendingPathComponent("Desktop before adoption " + stamp, isDirectory: true)
+            try files.moveItem(at: desktop, to: previous)
+            aside = previous
+        }
+        try files.moveItem(at: link, to: desktop)
+        try point(link, to: desktop)
+        return aside
+    }
+
+    /// Points the default path at a profile. Claude must be closed, or it would keep writing to the previous profile.
+    static func point(_ link: URL, to desktop: URL) throws {
+        let files = FileManager.default
+        if files.fileExists(atPath: link.path), (try? files.destinationOfSymbolicLink(atPath: link.path)) == nil {
+            throw SwitchError("‪\(link.path)‬ אינו קישור. פתח מחדש את ‪Claude Switch‬ כש־‪Claude‬ סגור כדי לצרף אותו לפרופיל.")
+        }
+        let staged = link.deletingLastPathComponent().appendingPathComponent(".claude-switch-" + UUID().uuidString)
+        try files.createSymbolicLink(at: staged, withDestinationURL: desktop)
+        guard rename(staged.path, link.path) == 0 else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            try? files.removeItem(at: staged)
+            throw error
+        }
     }
 }
 
@@ -65,8 +157,6 @@ enum Desktop {
     }
 
     private static let notificationQueue = DispatchQueue(label: "local.shlomo.claude-switch.notifications")
-    private static let preferenceQueue = DispatchQueue(label: "local.shlomo.claude-switch.preferences")
-    private static let rememberedKey = "lastDetectedAccount"
 
     static let applicationChanges: AnyPublisher<ApplicationChange, Never> = {
         Deferred {
@@ -89,22 +179,6 @@ enum Desktop {
         .eraseToAnyPublisher()
     }()
 
-    static func rememberedAccount() async -> RememberedAccount? {
-        await withCheckedContinuation { continuation in
-            preferenceQueue.async {
-                let data = UserDefaults.standard.data(forKey: rememberedKey)
-                continuation.resume(returning: data.flatMap { try? JSONDecoder().decode(RememberedAccount.self, from: $0) })
-            }
-        }
-    }
-
-    static func remember(_ account: RememberedAccount) {
-        preferenceQueue.async {
-            guard let bytes = try? JSONEncoder().encode(account) else { return }
-            UserDefaults.standard.set(bytes, forKey: rememberedKey)
-        }
-    }
-
     static func isClosed() async -> Bool {
         await inspect { running.isEmpty }
     }
@@ -114,16 +188,13 @@ enum Desktop {
     }
 
     struct ActiveAccount: Equatable {
-        let display: Profile
-        let storage: Profile
+        let profile: Profile
         let accountID: UUID
     }
 
     struct TransferEndpoint: Equatable {
         let accountID: UUID
         let records: URL
-        let projects: URL
-        let trustConfig: URL?
         let pinDatabase: URL?
         let worktreeRegistry: URL?
 
@@ -135,36 +206,12 @@ enum Desktop {
             }
             accountID = id
             records = location.records
-            projects = location.projects
-            trustConfig = location.trustConfig
             pinDatabase = location.pinDatabase
             worktreeRegistry = location.worktreeRegistry
         }
 
         var location: History.Location {
-            .init(records: records, projects: projects, trustConfig: trustConfig, pinDatabase: pinDatabase,
-                  worktreeRegistry: worktreeRegistry)
-        }
-    }
-
-    struct RememberedAccount: Codable, Equatable {
-        let displayID: String
-        let storageID: String
-        let accountID: UUID
-
-        init?(_ active: ActiveAccount) {
-            guard active.storage.accountID == active.accountID else { return nil }
-            accountID = active.accountID
-            displayID = active.display.id
-            storageID = active.storage.id
-        }
-
-        func resolve(in profiles: [Profile]) -> ActiveAccount? {
-            guard let display = profiles.first(where: { $0.id == displayID }),
-                  display.accountID == accountID else { return nil }
-            let storage = storageID == Profile.standard.id ? Profile.standard : display
-            guard storage.id == storageID, storage.accountID == accountID else { return nil }
-            return ActiveAccount(display: display, storage: storage, accountID: accountID)
+            .init(records: records, pinDatabase: pinDatabase, worktreeRegistry: worktreeRegistry)
         }
     }
 
@@ -214,13 +261,8 @@ enum Desktop {
         }
     }
 
-    private nonisolated static func resolveActiveAccount(_ storage: Profile, in profiles: [Profile]) -> ActiveAccount? {
-        guard let accountID = storage.accountID else { return nil }
-        if !storage.isStandard { return ActiveAccount(display: storage, storage: storage, accountID: accountID) }
-        // The same account can be open in the default install while its history lives in a different directory.
-        let matches = profiles.filter { $0.accountID == accountID }
-        guard matches.count == 1, let display = matches.first else { return nil }
-        return ActiveAccount(display: display, storage: storage, accountID: accountID)
+    private nonisolated static func resolveActiveAccount(_ profile: Profile, in profiles: [Profile]) -> ActiveAccount? {
+        profile.accountID.map { ActiveAccount(profile: profile, accountID: $0) }
     }
 
     private nonisolated static func profile(of pid: pid_t, in profiles: [Profile]) throws -> Profile {
@@ -233,11 +275,14 @@ enum Desktop {
         let command = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         ps.waitUntilExit()
         guard ps.terminationStatus == 0 else { throw SwitchError("לא ניתן לזהות איזה חשבון פתוח.") }
-        if let profile = profiles.first(where: { !$0.isStandard && command.contains("--user-data-dir=" + $0.desktop.path) }) {
+        if let profile = profiles.first(where: { command.contains("--user-data-dir=" + $0.desktop.path) }) {
             return profile
         }
         guard !command.contains("--user-data-dir") else { throw SwitchError("פתוח פרופיל חיצוני. סגור אותו כדי להמשיך.") }
-        return .standard
+        guard let profile = ProfileStore.defaultProfile(in: profiles) else {
+            throw SwitchError("פתוחה התקנה של ‪Claude‬ שאינה שייכת לאף חשבון ברשימה.")
+        }
+        return profile
     }
 
     static func quit() async throws {
@@ -275,12 +320,7 @@ enum Desktop {
     static func isOpen(_ candidate: Profile, known profiles: [Profile]) async throws -> Bool {
         try await inspect {
             let pids = running.map(\.processIdentifier)
-            let accountID = candidate.accountID
-            return try pids.contains { pid in
-                let storage = try profile(of: pid, in: profiles)
-                if storage == candidate { return true }
-                return storage.isStandard && accountID != nil && storage.accountID == accountID
-            }
+            return try pids.contains { try profile(of: $0, in: profiles) == candidate }
         }
     }
 
@@ -334,7 +374,6 @@ enum Desktop {
                     if let app = running.first(where: { app in
                         !app.isTerminated && (try? Self.profile(of: app.processIdentifier, in: profiles)) == profile
                     }) {
-                        try synchronizeSharedSettings(for: profile)
                         guard app.isActive || app.activate() else {
                             throw SwitchError("חלון החשבון ״\(profile.name)״ כבר פתוח, אבל לא הצלחתי להעביר אליו את המיקוד.")
                         }
@@ -345,16 +384,13 @@ enum Desktop {
                     guard let url = workspace.urlForApplication(withBundleIdentifier: bundleID) else {
                         throw SwitchError("לא נמצאה התקנה של ‪Claude Desktop‬.")
                     }
-                    try synchronizeSharedSettings(for: profile)
                     let config = NSWorkspace.OpenConfiguration()
                     config.createsNewApplicationInstance = true
-                    if !profile.isStandard {
-                        for directory in [profile.desktop, profile.code] {
-                            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                                    attributes: [.posixPermissions: 0o700])
-                        }
+                    // Only a profile other than the default one needs the argument; every profile shares ~/.claude.
+                    if ProfileStore.defaultProfile(in: profiles) != profile {
+                        try FileManager.default.createDirectory(at: profile.desktop, withIntermediateDirectories: true,
+                                                                attributes: [.posixPermissions: 0o700])
                         config.arguments = ["--user-data-dir=" + profile.desktop.path]
-                        config.environment = ["CLAUDE_CONFIG_DIR": profile.code.path]
                     }
                     workspace.openApplication(at: url, configuration: config) { _, error in
                         if let error { continuation.resume(throwing: error) }
@@ -367,13 +403,4 @@ enum Desktop {
         }
     }
 
-    static func synchronizeSharedSettings(for profile: Profile) throws {
-        guard !profile.isStandard else { return }
-        let backups = ProfileStore.root.appendingPathComponent("Preference Backups", isDirectory: true)
-        try CommitAttribution.synchronize(from: Profile.standard.code, into: profile.code,
-            backups: backups.appendingPathComponent("Commit Attribution/\(profile.id)", isDirectory: true))
-        try SharedHooks.synchronize(from: Profile.standard.code, into: profile.code,
-            record: ProfileStore.root.appendingPathComponent("Shared Hooks/\(profile.id).json"),
-            backups: backups.appendingPathComponent("Hooks/\(profile.id)", isDirectory: true))
-    }
 }

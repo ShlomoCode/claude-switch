@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 everystate --version
 
-for spec in AccountWorkflow HistoryTransfer TranscriptRouting Inspection SessionPins; do
+for spec in AccountWorkflow HistoryTransfer Inspection SessionPins; do
     printf '\n%s\n' "$spec"
     everystate -json "$spec.tla"
 done
@@ -35,7 +35,6 @@ expect_counterexample AccountWorkflow SingleOperation
 expect_counterexample AccountWorkflow CommitRemainsVisible
 expect_counterexample HistoryTransfer ValidatedBeforeMutation
 expect_counterexample HistoryTransfer NoUntrackedPartialResult
-expect_counterexample TranscriptRouting MissingDoesNotExposePriorText
 expect_counterexample Inspection WindowCanHandleEvents 'CONSTANTS Background = FALSE FreshOnly = TRUE'
 expect_counterexample Inspection OldInspectionNeverPublished 'CONSTANTS Background = TRUE FreshOnly = FALSE'
 expect_counterexample SessionPins TransferredPinsPresent

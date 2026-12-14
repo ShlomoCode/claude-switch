@@ -34,7 +34,7 @@ struct SwitchView: View {
 
     var body: some View {
         SwitchDashboard(
-            accounts: profiles, current: currentAccount?.display, sourceIsClosed: sourceIsClosed, pending: pendingProfiles, selection: $selection,
+            accounts: profiles, current: currentAccount?.profile, sourceIsClosed: sourceIsClosed, pending: pendingProfiles, selection: $selection,
             profilesLoaded: profilesLoaded, recoveryPending: recoveryPending, busy: busy,
             status: status, transferProgress: transferProgress, backup: backup,
             reload: loadProfiles,
@@ -116,7 +116,10 @@ struct SwitchView: View {
         Task { @MainActor in
             defer { finishOperation() }
             do {
-                profiles = try await Desktop.inspect { try ProfileStore.load() }
+                let loaded = try await Desktop.inspect { try ProfileStore.load() }
+                profiles = await Desktop.isClosed()
+                    ? try await Desktop.inspect { try Desktop.requireClosed(); return try ProfileStore.adoptDefaultInstall(loaded, requireClosed: Desktop.requireClosed) }
+                    : loaded
                 profilesLoaded = true
                 if !profiles.contains(where: { $0.id == selection }) { selection = "" }
             } catch {
@@ -185,7 +188,7 @@ struct SwitchView: View {
     }
 
     private func remove(_ profile: Profile) {
-        guard canStart(for: profile), !profile.isStandard else { return }
+        guard canStart(for: profile) else { return }
         busy = true
         let known = profiles
         let remaining = known.filter { $0.id != profile.id }
@@ -193,6 +196,9 @@ struct SwitchView: View {
             defer { finishOperation() }
             do {
                 try await checkPendingRecovery()
+                guard await Desktop.inspect({ ProfileStore.defaultProfile(in: known) != profile }) else {
+                    throw SwitchError("״\(profile.name)״ נפתח כשאר ‪Claude‬ מופעל בלי ‪Claude Switch‬. עבור קודם לחשבון אחר.")
+                }
                 guard try await !Desktop.isOpen(profile, known: known) else {
                     throw SwitchError("סגור את חלון ‪Claude‬ של ״\(profile.name)״ לפני ההסרה.")
                 }
@@ -207,8 +213,11 @@ struct SwitchView: View {
     private func sourceAccount(closed: Bool) async throws -> Desktop.ActiveAccount? {
         let known = profiles
         if closed {
-            let remembered = await Desktop.rememberedAccount()
-            return await Desktop.inspect { remembered?.resolve(in: known) }
+            return await Desktop.inspect {
+                ProfileStore.defaultProfile(in: known).flatMap { profile in
+                    profile.accountID.map { Desktop.ActiveAccount(profile: profile, accountID: $0) }
+                }
+            }
         }
         return try await Desktop.activeAccount(in: known, lastFocusedPID: lastFocusedPID)
     }
@@ -223,15 +232,11 @@ struct SwitchView: View {
                 refreshRequested = false
                 let known = profiles
                 let focusedPID = lastFocusedPID
-                let remembered = await Desktop.rememberedAccount()
                 let closed = await Desktop.isClosed()
-                let live = closed ? nil : try? await Desktop.activeAccount(in: known, lastFocusedPID: focusedPID)
+                let source = closed ? try? await sourceAccount(closed: true)
+                    : try? await Desktop.activeAccount(in: known, lastFocusedPID: focusedPID)
                 let snapshot = await Desktop.inspect {
-                    let source = closed ? remembered?.resolve(in: known) : live
-                    let latest = live.flatMap(Desktop.RememberedAccount.init)
-                    return (source: source, remembered: latest,
-                            pending: Set(known.filter { !$0.isSignedIn }.map(\.id)),
-                            recoveryPending: History.hasPendingReplacement())
+                    (pending: Set(known.filter { !$0.isSignedIn }.map(\.id)), recoveryPending: History.hasPendingReplacement())
                 }
                 let stillClosed = await Desktop.isClosed()
                 guard !busy, !refreshRequested else { continue }
@@ -240,8 +245,7 @@ struct SwitchView: View {
                     continue
                 }
                 sourceIsClosed = closed
-                currentAccount = snapshot.source
-                if let latest = snapshot.remembered, latest != remembered { Desktop.remember(latest) }
+                currentAccount = source
                 pendingProfiles = snapshot.pending
                 recoveryPending = snapshot.recoveryPending
             }
@@ -298,50 +302,45 @@ struct SwitchView: View {
                 guard let source else {
                     throw SwitchError("פתח את החשבון שממנו אתה עובר, ואז בחר את חשבון היעד.")
                 }
-                guard source.display != target else {
+                guard source.profile != target else {
                     status = "החשבון שבחרת כבר מוגדר כמקור."
                     return
                 }
-                let (from, to) = try await Desktop.inspect {
-                    (try Desktop.TransferEndpoint(source.storage), try Desktop.TransferEndpoint(target))
-                }
+                // Stop before closing Claude when the target cannot receive conversations.
+                let selectedTarget = try await Desktop.inspect { try Desktop.TransferEndpoint(target) }
                 let stillClosed = await Desktop.isClosed()
-                guard source.accountID == from.accountID, focusedPID == lastFocusedPID, closed == stillClosed else {
+                guard focusedPID == lastFocusedPID, closed == stillClosed else {
                     throw SwitchError("חשבון המקור השתנה. בדוק את הסימון ולחץ שוב.")
                 }
 
                 if !closed {
-                    reopen = source.storage
+                    reopen = source.profile
                     status = "סוגר את ‪Claude‬…"
                     try await Desktop.quit()
                 }
-                try await Desktop.inspect {
+                let known = profiles
+                profiles = try await Desktop.inspect {
                     try Desktop.requireClosed()
-                    try Desktop.synchronizeSharedSettings(for: target)
+                    return try ProfileStore.adoptDefaultInstall(known, requireClosed: Desktop.requireClosed)
                 }
-                status = "מתקין מודים מקומיים בפרופיל היעד…"
-                let modStatus: String
-                do {
-                    let mods = try await Desktop.inspect {
-                        try Desktop.requireClosed()
-                        return try LocalMods.install(from: [source.storage.code], into: target.code)
-                    }
-                    modStatus = mods > 0 ? " הותקנו \(mods) מודים מקומיים." : ""
-                } catch {
-                    modStatus = " התקנת המודים נעצרה. \(error.localizedDescription)"
+                let (from, to) = try await Desktop.inspect {
+                    (try Desktop.TransferEndpoint(source.profile), try Desktop.TransferEndpoint(target))
                 }
-                status = "מגבה ומחליף את השיחות…"
+                guard from.accountID == source.accountID, to.accountID == selectedTarget.accountID,
+                      to.records.lastPathComponent == selectedTarget.records.lastPathComponent else {
+                    throw SwitchError("חשבון המקור השתנה. בדוק את הסימון ולחץ שוב.")
+                }
+                status = "מגבה ומעביר את השיחות…"
                 let result = try await replaceHistory(from: from, source: source, to: to, target: target)
                 backup = result.backup
                 undoBackup = result.backup
-                var summary = "נפתח החשבון ״\(target.name)״. הועברו \(result.updated) רשומות שיחה."
-                if result.skipped > 0 { summary += " ב־\(result.skipped) רשומות לא נמצא תמלול מקומי." }
-                if result.kept > 0 { summary += " נשמרו \(result.kept) שיחות שבחשבון היעד יש בהן תוכן שאין במקור." }
-                if result.trustedWorkspaces > 0 {
-                    summary += " הועברו אישורי אמון ל־\(result.trustedWorkspaces) פרויקטים."
+                try await Desktop.inspect {
+                    try Desktop.requireClosed()
+                    try ProfileStore.point(ProfileStore.defaultDesktop, to: target.desktop)
                 }
+                var summary = "נפתח החשבון ״\(target.name)״. הועברו \(result.updated) רשומות שיחה."
+                if result.kept > 0 { summary += " נשמרו \(result.kept) שיחות שחסרות במקור או עדכניות יותר ביעד." }
                 if result.restoredPins > 0 { summary += " עודכנו נתוני הנעיצות של \(result.restoredPins) שיחות." }
-                summary += modStatus
                 summary += " לצפייה בשיחות, בחר בלשונית ‪Code‬."
                 status = "פותח את החשבון שבחרת…"
                 do {
@@ -380,8 +379,7 @@ struct SwitchView: View {
             return try History.replace(from: from.location, to: to.location, progress: { progress in
                 if sampler.shouldPublish(progress) { continuation.yield(progress) }
             }, validate: {
-                guard source.display.accountID == from.accountID,
-                      try Desktop.TransferEndpoint(source.storage) == from,
+                guard try Desktop.TransferEndpoint(source.profile) == from,
                       try Desktop.TransferEndpoint(target) == to else {
                     throw SwitchError("חשבון המקור, היעד או תיקיית השיחות השתנו במהלך המעבר.")
                 }

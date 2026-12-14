@@ -3,9 +3,9 @@ EXTENDS FiniteSets
 
 CONSTANT Safe
 VARIABLE s
-Files == {"metadata", "transcript", "obsolete", "trust", "pins"}
+Files == {"record", "archiveIndex", "worktrees", "pins"}
 Before == [f \in Files |-> "old"]
-After == [f \in Files |-> IF f = "obsolete" THEN "absent" ELSE "new"]
+After == [f \in Files |-> "new"]
 None == "none"
 
 Init ==

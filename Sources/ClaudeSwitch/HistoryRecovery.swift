@@ -20,25 +20,18 @@ extension History {
         struct File: Codable {
             let destination: URL
             let savedName: String?
-            let writtenDigest: Data?
             var savedVersion: FileVersion? = nil
-            var preserveAttribution: Bool? = nil
             var insertedWorktrees: [String: Data]? = nil
 
             func destinationVersion() throws -> FileVersion? {
                 // Desktop can update the registry just by opening the profile.
                 if insertedWorktrees != nil { return nil }
-                guard preserveAttribution == true else { return try History.fileVersion(destination) }
-                guard History.files.fileExists(atPath: destination.path) else { return nil }
-                try History.validateFile(destination)
-                let settings = try CommitAttribution.settingsWithoutAttribution(History.data(destination))
-                return FileVersion(length: settings.count, modified: nil, digest: Data(SHA256.hash(data: settings)))
+                return try History.fileVersion(destination)
             }
         }
 
         let backup: URL
         let files: [File]
-        var createdFolders: Set<URL>? = nil
 
         func validateSnapshots(_ restoreFiles: [File]) throws {
             for file in restoreFiles {
@@ -59,25 +52,9 @@ extension History {
             try validateSnapshots(restoreFiles)
             for (index, file) in restoreFiles.reversed().enumerated() {
                 if index.isMultiple(of: 32) { try requireClosed() }
-                // CLI settings can be changed independently after an interrupted Desktop transfer.
-                if let digest = file.writtenDigest {
-                    guard History.files.fileExists(atPath: file.destination.path),
-                          try Data(SHA256.hash(data: History.data(file.destination))) == digest else { continue }
-                }
                 if let inserted = file.insertedWorktrees {
                     let original = try file.savedName.map { try History.data(backup.appendingPathComponent($0)) }
                     try WorktreeRegistry.undoInsertions(inserted, at: file.destination, original: original)
-                    continue
-                }
-                if file.preserveAttribution == true {
-                    let saved = try file.savedName.map { try History.data(backup.appendingPathComponent($0)) }
-                    let current = try file.destinationVersion().map { _ in try History.data(file.destination) }
-                    if let restored = try CommitAttribution.restoringSettings(saved, preserving: current) {
-                        try History.files.createDirectory(at: file.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try restored.write(to: file.destination, options: .atomic)
-                    } else if current != nil {
-                        try History.files.removeItem(at: file.destination)
-                    }
                     continue
                 }
                 if let savedName = file.savedName {
@@ -86,10 +63,6 @@ extension History {
                 } else if History.files.fileExists(atPath: file.destination.path) {
                     try History.files.removeItem(at: file.destination)
                 }
-            }
-            for folder in createdFolders ?? [] where History.isDirectory(folder) {
-                try requireClosed()
-                if try History.list(folder).isEmpty { try History.files.removeItem(at: folder) }
             }
         }
     }
@@ -105,7 +78,7 @@ extension History {
         try validateFile(url)
         let info = try url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let length = info.fileSize ?? -1
-        // Verify small backups by content without reading multi-gigabyte cloned transcripts.
+        // Verify small backups by content without reading large pin databases whole.
         let checksum = digest && length <= 1_048_576 ? try Data(SHA256.hash(data: data(url))) : nil
         return FileVersion(length: length, modified: checksum == nil ? info.contentModificationDate : nil, digest: checksum)
     }
@@ -203,39 +176,6 @@ extension History {
         guard info.isRegularFile == true && info.isSymbolicLink != true else {
             throw SwitchError("נמצא קובץ שיחה שאינו קובץ רגיל.")
         }
-    }
-
-    static func sameSmallFile(_ source: URL, _ destination: URL) -> Bool {
-        var targetInfo = stat()
-        guard lstat(destination.path, &targetInfo) == 0, targetInfo.st_mode & S_IFMT == S_IFREG,
-              (0...1_048_576).contains(targetInfo.st_size) else { return false }
-        let input = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard input >= 0 else { return false }
-        defer { Darwin.close(input) }
-        var sourceInfo = stat()
-        guard fstat(input, &sourceInfo) == 0, sourceInfo.st_mode & S_IFMT == S_IFREG,
-              targetInfo.st_size == sourceInfo.st_size else { return false }
-        let output = Darwin.open(destination.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard output >= 0 else { return false }
-        defer { Darwin.close(output) }
-        var openedTarget = stat()
-        guard fstat(output, &openedTarget) == 0, openedTarget.st_mode & S_IFMT == S_IFREG,
-              openedTarget.st_size == sourceInfo.st_size else { return false }
-        let size = Int(sourceInfo.st_size)
-        return withUnsafeTemporaryAllocation(byteCount: max(1, size) * 2, alignment: 8) { buffers in
-            let sourceBytes = buffers.baseAddress!
-            let targetBytes = sourceBytes + max(1, size)
-            return pread(input, sourceBytes, size, 0) == size && pread(output, targetBytes, size, 0) == size
-                && memcmp(sourceBytes, targetBytes, size) == 0
-        }
-    }
-
-    static func snapshotDirectory(_ source: URL, to destination: URL) -> Bool {
-        guard isDirectory(source) else { return false }
-        if clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 { return true }
-        // A failed recursive clone can leave a partial directory.
-        try? files.removeItem(at: destination)
-        return false
     }
 
     static func copyFile(from source: URL, to destination: URL, toNewPath: Bool = false) throws {
