@@ -187,6 +187,25 @@ final class HistoryTests: XCTestCase {
         }
     }
 
+    func testProfileConfigurationBecomesAvailableDuringLookup() throws {
+        try fixture { root, _, _ in
+            let account = UUID().uuidString
+            let org = UUID().uuidString
+            let records = root.appendingPathComponent("claude-code-sessions/\(account)/\(org)")
+            try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
+            let config = root.appendingPathComponent("config.json")
+            let bytes = try JSONSerialization.data(withJSONObject: ["lastKnownAccountUuid": account])
+            let written = expectation(description: "config published")
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30)) {
+                defer { written.fulfill() }
+                do { try bytes.write(to: config, options: .atomic) }
+                catch { XCTFail(error.localizedDescription) }
+            }
+            XCTAssertEqual(try History.location(desktop: root, displayName: "test").records.lastPathComponent, org)
+            wait(for: [written], timeout: 2)
+        }
+    }
+
     func testMissingCurrentOrganizationNeverFallsBackToAnotherOrganization() throws {
         try fixture { root, _, _ in
             let uuid = UUID().uuidString
