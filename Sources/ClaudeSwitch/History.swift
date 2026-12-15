@@ -59,8 +59,25 @@ enum History {
         try location(desktop: profile.desktop, displayName: profile.name, pinDatabase: profile.pinDatabase)
     }
 
+    static func profileSettings(desktop: URL, displayName: String) throws -> [String: Any] {
+        let config = desktop.appendingPathComponent("config.json")
+        var delays = [0.05, 0.15, 0.3].makeIterator()
+        while true {
+            do {
+                return try json(data(config))
+            } catch let error as CocoaError {
+                if error.code == .fileReadUnknown || error.code == .fileReadNoSuchFile, let delay = delays.next() {
+                    Thread.sleep(forTimeInterval: delay)
+                    continue
+                }
+                let cause = (error.userInfo[NSUnderlyingErrorKey] as? NSError) ?? (error as NSError)
+                throw SwitchError("לא ניתן לקרוא את ‪config.json‬ של ״\(displayName)״. ‪\(cause.localizedDescription) (\(cause.domain) \(cause.code))‬")
+            }
+        }
+    }
+
     static func location(desktop: URL, displayName: String, pinDatabase: URL? = nil) throws -> Location {
-        let settings = try json(data(desktop.appendingPathComponent("config.json")))
+        let settings = try profileSettings(desktop: desktop, displayName: displayName)
         guard let account = settings["lastKnownAccountUuid"] as? String, UUID(uuidString: account) != nil else {
             throw SwitchError("התחבר בתוך ‪Claude‬ בפרופיל ״\(displayName)״.")
         }

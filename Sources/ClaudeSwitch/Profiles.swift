@@ -200,7 +200,8 @@ enum Desktop {
 
         init(_ profile: Profile) throws {
             let location = try History.location(profile)
-            guard let id = profile.accountID,
+            let settings = try History.profileSettings(desktop: profile.desktop, displayName: profile.name)
+            guard let account = settings["lastKnownAccountUuid"] as? String, let id = UUID(uuidString: account),
                   UUID(uuidString: location.records.deletingLastPathComponent().lastPathComponent) == id else {
                 throw SwitchError("החשבון השתנה במהלך זיהוי תיקיית השיחות.")
             }
