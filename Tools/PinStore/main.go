@@ -90,6 +90,10 @@ func (s slice) encode(pins []string) ([]byte, error) {
 		return nil, err
 	}
 	s.value["pinnedOrder"] = pinnedOrder
+	return s.serialize()
+}
+
+func (s slice) serialize() ([]byte, error) {
 	value, err := json.Marshal(s.value)
 	if err != nil {
 		return nil, err
@@ -99,7 +103,7 @@ func (s slice) encode(pins []string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.encoding == 1 {
+	if s.encoding == 1 && ascii(payload) {
 		return append([]byte{1}, payload...), nil
 	}
 	encoded := []byte{0}
@@ -147,7 +151,7 @@ func replaceLocalEntries(current, restored []string, prefix string, owned map[st
 
 func readPinStores(db *leveldb.DB) (map[string][]byte, error) {
 	stores := make(map[string][]byte, len(pinFields))
-	for key := range pinFields {
+	for _, key := range storeKeys {
 		value, err := db.Get([]byte(key), nil)
 		if errors.Is(err, leveldb.ErrNotFound) {
 			continue
@@ -181,7 +185,7 @@ func save(path string, previous, rewritten map[string][]byte, create bool) error
 		return err
 	}
 	current, err := readPinStores(db)
-	for key := range pinFields {
+	for _, key := range storeKeys {
 		if err == nil && ((current[key] == nil) != (previous[key] == nil) || !bytes.Equal(current[key], previous[key])) {
 			err = errors.New("staged target changed")
 		}
@@ -202,6 +206,10 @@ func restore(sourcePath, stagedPath string, incoming []string) (int, error) {
 }
 
 func restorePins(sourcePath, stagedPath, indexedDB string, incoming []string, owned map[string]bool) (int, bool, error) {
+	return restoreStores(sourcePath, stagedPath, indexedDB, incoming, owned, false)
+}
+
+func restoreStores(sourcePath, stagedPath, indexedDB string, incoming []string, owned map[string]bool, sidesOnly bool) (int, bool, error) {
 	if len(incoming) == 0 {
 		return 0, false, nil
 	}
@@ -216,11 +224,16 @@ func restorePins(sourcePath, stagedPath, indexedDB string, incoming []string, ow
 	if err != nil {
 		return 0, false, errors.New("could not read source pin store")
 	}
-	restored, err := sourceOrder(sourceData, incoming)
+	pinIDs := incoming
+	if owned != nil {
+		pinIDs = slices.DeleteFunc(slices.Clone(incoming), func(id string) bool { return !owned[id] })
+	}
+	restored, err := sourceOrder(sourceData, pinIDs)
 	if err != nil {
 		return 0, false, errors.New("source pinned order has an unsupported format")
 	}
-	if sourceData[startupKey] == nil && sourceData[storageKey] == nil {
+	pins := !sidesOnly && (sourceData[startupKey] != nil || sourceData[storageKey] != nil)
+	if !pins && sourceData[numbersKey] == nil && sourceData[panesKey] == nil {
 		return 0, false, nil
 	}
 	targetInfo, err := os.Stat(stagedPath)
@@ -250,26 +263,31 @@ func restorePins(sourcePath, stagedPath, indexedDB string, incoming []string, ow
 		}
 	}
 	rewritten := make(map[string][]byte, len(pinFields))
-	for key, field := range pinFields {
-		if key == startupKey && targetData[key] == nil {
-			continue
+	if err := mergeSideChats(sourceData, targetData, rewritten, incoming); err != nil {
+		return 0, false, err
+	}
+	if pins {
+		for key, field := range pinFields {
+			if key == startupKey && targetData[key] == nil {
+				continue
+			}
+			target, err := parseSlice(targetData[key], field)
+			if err != nil {
+				return 0, false, errors.New("staged target pinned order has an unsupported format")
+			}
+			newPins := replaceLocalEntries(target.pins, restored, localPinPrefix, owned)
+			if slices.Equal(target.pins, newPins) {
+				continue
+			}
+			value, err := target.encode(newPins)
+			if err != nil {
+				return 0, false, errors.New("could not encode staged target pins")
+			}
+			rewritten[key] = value
 		}
-		target, err := parseSlice(targetData[key], field)
-		if err != nil {
-			return 0, false, errors.New("staged target pinned order has an unsupported format")
-		}
-		newPins := replaceLocalEntries(target.pins, restored, localPinPrefix, owned)
-		if slices.Equal(target.pins, newPins) {
-			continue
-		}
-		value, err := target.encode(newPins)
-		if err != nil {
-			return 0, false, errors.New("could not encode staged target pins")
-		}
-		rewritten[key] = value
 	}
 	var indexedChanged bool
-	if indexedDB != "" {
+	if pins && indexedDB != "" {
 		bareIDs := make([]string, 0, len(restored))
 		for _, pin := range restored {
 			bareIDs = append(bareIDs, strings.TrimPrefix(pin, "code:"))
@@ -321,6 +339,7 @@ func runReport(args []string) (transferReport, error) {
 	ids := flags.String("ids", "", "transferred session identifiers in JSON")
 	indexed := flags.String("indexed-db", "", "staged Chromium IndexedDB directory")
 	replaced := flags.String("replaced-ids", "", "session identifiers owned by the replacement")
+	sidesOnly := flags.Bool("side-chats-only", false, "repair side chat links without changing pins")
 	if err := flags.Parse(args); err != nil || flags.NArg() != 0 || *from == "" || *to == "" || *ids == "" {
 		return transferReport{}, errors.New("expected -from, -to and -ids")
 	}
@@ -344,7 +363,7 @@ func runReport(args []string) (transferReport, error) {
 			owned[id] = true
 		}
 	}
-	count, changed, err := restorePins(*from, *to, *indexed, incoming, owned)
+	count, changed, err := restoreStores(*from, *to, *indexed, incoming, owned, *sidesOnly)
 	return transferReport{Restored: count, Changed: changed}, err
 }
 

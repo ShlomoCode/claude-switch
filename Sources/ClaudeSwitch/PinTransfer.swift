@@ -198,7 +198,7 @@ enum PinTransfer {
         process.waitUntilExit()
         guard process.terminationStatus == 0,
               let report = try? JSONDecoder().decode(Report.self, from: response) else {
-            throw SwitchError("קריאת או עדכון רשימת הנעיצות נכשלו לפני שינוי היעד.")
+            throw SwitchError("קריאת או עדכון הנעיצות ושיחות הצד נכשלו לפני שינוי היעד.")
         }
         return report
     }

@@ -214,9 +214,10 @@ enum History {
         if let worktrees {
             changes.append(worktrees.change)
         }
-        let transferredIDs = transferredSessions.compactMap { $0["sessionId"] as? String }
+        let sessionIDs = Set(sourceNames.map { String($0.dropLast(".json".count)) })
+        let notes = try missingNotes(from: source, to: target, sessions: sessionIDs)
         let pins = try PinTransfer.prepare(from: source.pinDatabase, to: target.pinDatabase,
-                                           sessionIDs: transferredIDs,
+                                           sessionIDs: sessionIDs.sorted(),
                                            storage: storage, indexedDatabase: target.pinDatabase.map {
                                                $0.deletingLastPathComponent().deletingLastPathComponent()
                                                    .appendingPathComponent("IndexedDB/https_claude.ai_0.indexeddb.leveldb", isDirectory: true)
@@ -234,6 +235,7 @@ enum History {
         }
         var previousFiles = Set(changes.map(\.record).filter { files.fileExists(atPath: $0.path) })
         var affected = Set(changes.map(\.record))
+        affected.formUnion(notes.keys)
         if let pins {
             try pins.validate()
             guard affected.isDisjoint(with: pins.affected) else {
@@ -273,7 +275,8 @@ enum History {
         }
         var mutated: Set<URL> = []
         do {
-            report(.updatingRecords, 0, changes.count)
+            let total = changes.count + notes.count
+            report(.updatingRecords, 0, total)
             for (index, change) in changes.enumerated() {
                 try checkTransferPeriodically()
                 if change.record.deletingLastPathComponent().path != target.records.path {
@@ -281,7 +284,15 @@ enum History {
                 }
                 try change.metadata.write(to: change.record, options: .atomic)
                 mutated.insert(change.record)
-                report(.updatingRecords, index + 1, changes.count)
+                report(.updatingRecords, index + 1, total)
+            }
+            for (index, note) in notes.enumerated() {
+                try checkTransferPeriodically()
+                try files.createDirectory(at: note.key.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                          attributes: [.posixPermissions: 0o700])
+                try files.copyItem(at: note.value, to: note.key)
+                mutated.insert(note.key)
+                report(.updatingRecords, changes.count + index + 1, total)
             }
             if let pins {
                 try checkTransfer()

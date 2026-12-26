@@ -3,6 +3,29 @@ import XCTest
 @testable import ClaudeSwitch
 
 final class HistoryTests: XCTestCase {
+    func testSideNotesFollowSessionsWithoutReplacingTargetFiles() throws {
+        try fixture { root, source, target in
+            try write(["sessionId": "local_parent"], in: source)
+            func profile(_ location: History.Location) -> History.Location {
+                History.Location(records: location.records, pinDatabase: location.records.deletingLastPathComponent()
+                    .appendingPathComponent("Local Storage/leveldb"))
+            }
+            let a = source.records.deletingLastPathComponent().appendingPathComponent("side-session-notes")
+            let b = target.records.deletingLastPathComponent().appendingPathComponent("side-session-notes")
+            for path in [a.appendingPathComponent("local_parent"), a.appendingPathComponent("local_other"),
+                         b.appendingPathComponent("local_parent")] {
+                try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+                try Data("keep".utf8).write(to: path.appendingPathComponent("existing"))
+            }
+            try Data("old".utf8).write(to: a.appendingPathComponent("local_parent/existing"))
+            try Data("new".utf8).write(to: a.appendingPathComponent("local_parent/note"))
+            _ = try History.replace(from: profile(source), to: profile(target), storage: root, requireClosed: {})
+            XCTAssertEqual(try History.data(b.appendingPathComponent("local_parent/note")), Data("new".utf8))
+            XCTAssertEqual(try History.data(b.appendingPathComponent("local_parent/existing")), Data("keep".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: b.appendingPathComponent("local_other").path))
+        }
+    }
+
     func testTransferKeepsNewerAndTargetOnlyRecordsAndDerivesTheArchiveIndex() throws {
         try fixture { root, source, target in
             try write(["sessionId": "local_moved", "lastActivityAt": 200, "isArchived": true,
